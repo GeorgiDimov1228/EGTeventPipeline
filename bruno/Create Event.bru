@@ -1,0 +1,27 @@
+meta {
+  name: Create Event
+  type: http
+  seq: 1
+}
+
+post {
+  url: http://localhost:8080/events
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "event_id": "550e8400-e29b-41d4-a716-446655440000",
+    "event_type": "user.signup",
+    "source": "auth-service",
+    "payload": { "email": "player@example.com", "plan": "vip" },
+    "occurred_at": "2026-05-27T10:00:00Z"
+  }
+}
+
+docs {
+  Valid event -> 202 Accepted. Service A validates and produces it to Kafka;
+  Service B consumes it and writes it to Postgres. Query it back over gRPC
+  (see README) with the same event_id.
+}

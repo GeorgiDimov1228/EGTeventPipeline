@@ -1,0 +1,7 @@
+# compiled service binaries (from `go build ./cmd/...`)
+/service-a
+/service-b
+*.exe
+
+# OS / editor noise
+.DS_Store

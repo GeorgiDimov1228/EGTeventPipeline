@@ -1,0 +1,26 @@
+meta {
+  name: Invalid Event (400)
+  type: http
+  seq: 2
+}
+
+post {
+  url: http://localhost:8080/events
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "event_id": "not-a-uuid",
+    "event_type": "user.signup",
+    "source": "auth-service",
+    "payload": {},
+    "occurred_at": "2026-05-27T10:00:00Z"
+  }
+}
+
+docs {
+  event_id is not a valid UUID -> 400 Bad Request with the validation reason
+  in the body. Try blanking any other field to see its specific error.
+}

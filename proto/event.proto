@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package event.v1;
+
+option go_package = "egtpipeline/proto/eventpb;eventpb";
+
+// EventService exposes read access to stored events (served by Service B).
+service EventService {
+  // GetEvent returns a single stored event by its UUID.
+  rpc GetEvent(GetEventRequest) returns (Event);
+  // ListEvents returns all stored events (no pagination, per the task spec).
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+}
+
+message Event {
+  string event_id = 1;
+  string event_type = 2;
+  string source = 3;
+  string payload = 4;      // JSON payload serialized as a string
+  string occurred_at = 5;  // RFC3339, client-supplied event time
+  string ingested_at = 6;  // RFC3339, server-assigned write time
+}
+
+message GetEventRequest {
+  string event_id = 1;
+}
+
+message ListEventsRequest {}
+
+message ListEventsResponse {
+  repeated Event events = 1;
+}

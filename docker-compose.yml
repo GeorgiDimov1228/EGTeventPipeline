@@ -1,0 +1,122 @@
+name: egt-event-pipeline
+
+services:
+  # Kafka 3.7 in KRaft mode — single node acting as both broker and controller,
+  # so there is no ZooKeeper. Two listeners: kafka:9092 for other containers,
+  # localhost:9094 for tools on the host (grpcurl/console).
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9094
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+
+  # One-shot: create the topic and warm the group coordinator before the services start.
+  # On a freshly-wiped broker the coordinator (__consumer_offsets) is not ready the instant
+  # Kafka reports "healthy"; a consumer that connects too early gets COORDINATOR_NOT_AVAILABLE
+  # and kafka-go does not recover from it. Joining a throwaway group here forces the coordinator
+  # to initialise, so service-b joins cleanly on the very first `docker compose up`.
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic events --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic events --group warmup --from-beginning --timeout-ms 10000 || true
+        echo "kafka-init: topic created, coordinator warmed"
+
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: egt
+      POSTGRES_PASSWORD: egt
+      POSTGRES_DB: egt
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U egt -d egt"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # golang-migrate runs the schema migration once, then exits 0. service-b waits
+  # for it to complete before starting.
+  migrate:
+    image: migrate/migrate:v4.17.1
+    container_name: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      ["-path", "/migrations",
+       "-database", "postgres://egt:egt@postgres:5432/egt?sslmode=disable",
+       "up"]
+
+  service-a:
+    build:
+      context: .
+      args:
+        SERVICE: service-a
+    container_name: service-a
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"   # HTTP ingest
+      - "50051:50051" # gRPC health
+    environment:
+      HTTP_ADDR: ":8080"
+      GRPC_ADDR: ":50051"
+      KAFKA_BROKERS: "kafka:9092"
+      KAFKA_TOPIC: "events"
+
+  service-b:
+    build:
+      context: .
+      args:
+        SERVICE: service-b
+    container_name: service-b
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "50052:50052" # gRPC query API
+    environment:
+      GRPC_ADDR: ":50052"
+      KAFKA_BROKERS: "kafka:9092"
+      KAFKA_TOPIC: "events"
+      KAFKA_GROUP: "event-consumer"
+      DATABASE_URL: "postgres://egt:egt@postgres:5432/egt?sslmode=disable"
