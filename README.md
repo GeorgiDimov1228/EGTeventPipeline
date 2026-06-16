@@ -1,8 +1,8 @@
 # EGT Event Pipeline
 
-Two Go services connected by Apache Kafka. **Service A** ingests events over HTTP and
-publishes them to Kafka; **Service B** consumes them, stores them in PostgreSQL, and serves
-them back over gRPC. Everything runs with a single `docker compose up`.
+Two Go services over Apache Kafka. **Service A** ingests events over HTTP and publishes to
+Kafka; **Service B** consumes them, stores them in PostgreSQL, and serves them back over gRPC.
+Runs with one `docker compose up`.
 
 ```
                 POST /events  ->  202 / 400      produce (async)
@@ -74,8 +74,8 @@ sequenceDiagram
 
 ## Event schema
 
-The payload is a **[CloudEvents](https://cloudevents.io)-style envelope**: a generic wrapper
-around any domain event. The five client-supplied fields are below; the server adds `ingested_at`.
+Payload is a **[CloudEvents](https://cloudevents.io)-style envelope**: a generic wrapper around
+any domain event. Five client-supplied fields below; the server adds `ingested_at`.
 
 | field         | JSON type     | DB column                | required rule                |
 |---------------|---------------|--------------------------|------------------------------|
@@ -112,15 +112,15 @@ Example body:
 
 ## Quick start
 
-Requires Docker (with Compose). No local Go needed — the services build inside the image.
+Needs Docker (with Compose). No local Go — the services build inside the image.
 
 ```bash
 docker compose up --build
 ```
 
-This brings up Kafka (KRaft) and Postgres 16, then runs two one-shot jobs — `kafka-init` (creates
-the `events` topic and warms the group coordinator) and `migrate` (applies the DB schema) — and
-finally both services. Ports:
+Brings up Kafka (KRaft) and Postgres 16, runs two one-shot jobs — `kafka-init` (creates the
+`events` topic and warms the group coordinator) and `migrate` (applies the DB schema) — then both
+services. Ports:
 
 | Service     | Port    | Purpose                       |
 |-------------|---------|-------------------------------|
@@ -151,7 +151,7 @@ A missing/invalid field returns `400` with the reason, e.g. `event_id is require
 
 ### 2. Read it back — gRPC ([grpcurl](https://github.com/fullstorydev/grpcurl))
 
-gRPC reflection is enabled, so no `.proto` files are needed:
+gRPC reflection is on, so no `.proto` files needed:
 
 ```bash
 # single record by id
@@ -169,13 +169,13 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check   # -> {"status":
 
 ### 3. Bruno collection (preferred)
 
-The `bruno/` folder *is* the collection (plain-text `.bru` files) — there's no import/upload step:
+The `bruno/` folder *is* the collection (plain-text `.bru` files) — no import/upload step:
 
 - **Bruno app:** *Open Collection* → select the `bruno/` folder.
 - **CLI (headless):** `npm i -g @usebruno/cli`, then `cd bruno && bru run` (services must be up).
 
-It contains **Create Event** (→ 202) and **Invalid Event (400)**. The curl + grpcurl commands
-above cover the same calls for a pure-CLI workflow, so Bruno is optional.
+Holds **Create Event** (→ 202) and **Invalid Event (400)**. The curl + grpcurl commands above
+cover the same calls for a pure-CLI workflow, so Bruno is optional.
 
 ## Project layout
 
@@ -196,9 +196,14 @@ EGTeventPipeline/
 │   ├── 000001_init.up.sql         # CREATE TABLE events
 │   └── 000001_init.down.sql       # DROP TABLE events (rollback)
 │
-├── internal/event/
-│   ├── event.go                   # shared Event envelope + Validate()  (one source of truth)
-│   └── event_test.go              # unit tests for validation
+├── internal/                      # shared by both services so they can't drift
+│   ├── event/
+│   │   ├── event.go               #   Event envelope + Validate()  (one source of truth)
+│   │   └── event_test.go          #   validation unit tests
+│   ├── config/
+│   │   └── config.go              #   env-var loader + shared defaults (topic, brokers)
+│   └── grpcutil/
+│       └── grpcutil.go            #   gRPC server bootstrap: health + reflection
 │
 ├── cmd/service-a/
 │   ├── main.go                    # HTTP POST /events + async Kafka producer + gRPC health
@@ -215,7 +220,8 @@ EGTeventPipeline/
 ```
 
 - **`cmd/`** — the two runnable services (two `main` packages).
-- **`internal/event`** — shared logic both services reuse (so they can't drift).
+- **`internal/`** — shared code both services reuse so they can't drift: `event` (envelope +
+  validation), `config` (env loader + defaults), `grpcutil` (gRPC health/reflection bootstrap).
 - **`proto/`** — the gRPC API contract + generated code.
 - **`migrations/`** — the database schema.
 - **`docker-compose.yml` + `Dockerfile`** — how it all boots locally.
@@ -223,27 +229,28 @@ EGTeventPipeline/
 
 ## Design decisions & trade-offs
 
-- **Async producer + `202 Accepted`.** Service A enqueues to Kafka with `kafka-go` in async mode
-  and returns immediately; delivery happens in the background (errors go to a completion
-  callback). `202` means *accepted for processing*, not *durably stored* — the right semantic for
-  fire-and-forget ingestion. A stronger guarantee would need a synchronous ack or a transactional
-  outbox; called out under *Improvements*.
-- **Manual offset commit + idempotent insert = at-least-once.** Service B fetches a message,
-  writes it, *then* commits the offset. A crash between write and commit means redelivery, which is
-  safe because `event_id` is the primary key and the insert uses `ON CONFLICT (event_id) DO NOTHING`.
+- **Async producer + `202 Accepted`.** Service A enqueues to Kafka via `kafka-go` async mode and
+  returns immediately; delivery happens in the background (errors go to a completion callback).
+  `202` means *accepted for processing*, not *durably stored* — the right semantic for
+  fire-and-forget ingestion. A stronger guarantee needs a synchronous ack or transactional outbox
+  (see *Improvements*).
+- **Manual offset commit + idempotent insert = at-least-once.** Service B fetches a message, writes
+  it, *then* commits the offset. A crash between write and commit means redelivery, which is safe:
+  `event_id` is the primary key and the insert uses `ON CONFLICT (event_id) DO NOTHING`.
 - **Log-and-continue.** Per the spec, a message that fails to parse or insert is logged and skipped
-  (the offset is still committed) so a single poison message can't wedge the pipeline. Production
-  would route these to a dead-letter topic instead.
-- **Event time vs. ingestion time.** `occurred_at` (client) and `ingested_at` (server) are kept
+  (offset still committed) so one poison message can't wedge the pipeline. Production would route
+  these to a dead-letter topic.
+- **Event time vs. ingestion time.** `occurred_at` (client) and `ingested_at` (server) stay
   separate — the distinction that matters for late/out-of-order events in any streaming system.
 - **Partition key = `source`.** Events from one source land on the same partition, preserving their
   relative order.
 - **Standard gRPC health service.** Service A's health endpoint is the off-the-shelf
-  `grpc.health.v1.Health` service — no custom proto, and tools/orchestrators already understand it.
+  `grpc.health.v1.Health` — no custom proto, and tools/orchestrators already understand it.
 - **gRPC reflection on both servers** so `grpcurl` works without shipping `.proto` files.
 - **Explicit `::uuid` / `::jsonb` casts** in the SQL so behaviour never depends on driver type
   inference; `JSONB` (not `TEXT`) lets Postgres validate and index the payload.
-- **Shared `internal/event` package** gives the producer and consumer one validation path.
+- **Shared `internal/` packages** give the producer and consumer one validation path (`event`) and
+  one copy each of the config loader (`config`) and gRPC bootstrap (`grpcutil`).
 - **Graceful shutdown.** Both services trap `SIGINT`/`SIGTERM`: Service A drains the HTTP server and
   `GracefulStop`s gRPC; Service B cancels the consumer loop, waits for the in-flight message, then
   closes the gRPC server, Kafka reader, and Postgres pool.
@@ -260,7 +267,7 @@ actually shared, and how the process stops cleanly.
 **Goroutines.** Service A: the HTTP server (one goroutine per request) and the gRPC server.
 Service B: the gRPC server (one goroutine per RPC) plus a single consumer goroutine.
 
-**No mutexes needed.** The only resources shared across goroutines are already concurrency-safe:
+**No mutexes needed.** The only cross-goroutine resources are already concurrency-safe:
 
 - `pgxpool.Pool` — shared by the consumer (inserts) and every gRPC handler; a *pool* leases a
   connection per call and locks internally, so concurrent use is safe by design.
@@ -270,10 +277,10 @@ We keep no shared *mutable* state of our own (the gRPC server struct only carrie
 once at startup), so there is nothing to guard. A mutex would only serialise work the pool exists
 to parallelise.
 
-**Shutdown is signal-driven.** `signal.NotifyContext(SIGINT, SIGTERM)` returns a context that is
-cancelled when the process is asked to stop (`docker stop` / Kubernetes send `SIGTERM`; Ctrl-C
-sends `SIGINT`). That one context does double duty: `<-ctx.Done()` is the "begin shutdown" trigger
-in `main`, and the same `ctx` is passed into `reader.FetchMessage(ctx)` so the blocking Kafka read
+**Shutdown is signal-driven.** `signal.NotifyContext(SIGINT, SIGTERM)` returns a context cancelled
+when the process is asked to stop (`docker stop` / Kubernetes send `SIGTERM`; Ctrl-C sends
+`SIGINT`). That one context does double duty: `<-ctx.Done()` is the "begin shutdown" trigger in
+`main`, and the same `ctx` is passed into `reader.FetchMessage(ctx)` so the blocking Kafka read
 unblocks instead of hanging. The *graceful* part is the ordered cleanup that follows — drain the
 HTTP server (`Shutdown`), `GracefulStop` the gRPC server, then close the Kafka reader/writer and DB
 pool.
@@ -302,7 +309,7 @@ automating them would use an integration harness such as [testcontainers](https:
 
 ## Local development (without Docker)
 
-Start just the infra, then run the services with the host-side Kafka listener:
+Start just the infra, then run the services against the host-side Kafka listener:
 
 ```bash
 docker compose up -d kafka postgres migrate
@@ -310,7 +317,7 @@ go run ./cmd/service-a   # defaults to KAFKA_BROKERS=localhost:9094, :8080 / :50
 go run ./cmd/service-b   # defaults to localhost:9094 + localhost:5432, :50052
 ```
 
-All configuration is via env vars (`HTTP_ADDR`, `GRPC_ADDR`, `KAFKA_BROKERS`, `KAFKA_TOPIC`,
+All config is via env vars (`HTTP_ADDR`, `GRPC_ADDR`, `KAFKA_BROKERS`, `KAFKA_TOPIC`,
 `KAFKA_GROUP`, `DATABASE_URL`) with sensible local defaults.
 
 ### Regenerating gRPC code

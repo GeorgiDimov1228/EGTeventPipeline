@@ -7,36 +7,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
-	"net"
 	"net/http"
-	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/segmentio/kafka-go"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/reflection"
 
+	"egtpipeline/internal/config"
 	"egtpipeline/internal/event"
+	"egtpipeline/internal/grpcutil"
 )
 
-func env(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
 func main() {
-	httpAddr := env("HTTP_ADDR", ":8080")
-	grpcAddr := env("GRPC_ADDR", ":50051")
-	brokers := strings.Split(env("KAFKA_BROKERS", "localhost:9094"), ",")
-	topic := env("KAFKA_TOPIC", "events")
+	httpAddr := config.Env("HTTP_ADDR", ":8080")
+	grpcAddr := config.Env("GRPC_ADDR", ":50051")
+	brokers := config.Brokers()
+	topic := config.Topic()
 
 	// Async producer: WriteMessages copies the message into an internal buffer and
 	// returns immediately; delivery happens in the background and errors arrive on
@@ -57,31 +46,27 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /events", handleEvents(writer))
-	httpSrv := &http.Server{Addr: httpAddr, Handler: mux}
-
-	lis, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
-		log.Fatalf("grpc listen: %v", err)
+	httpSrv := &http.Server{
+		Addr:              httpAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,  // cap slow header sends
+		ReadTimeout:       10 * time.Second, // cap slow/half-open bodies (io.ReadAll waits for EOF)
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-	grpcSrv := grpc.NewServer()
-	hs := health.NewServer()
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(grpcSrv, hs)
-	reflection.Register(grpcSrv) // so grpcurl works without the .proto files
+
+	grpcSrv := grpcutil.NewServer()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if err := grpcutil.Serve("service-a", grpcAddr, grpcSrv); err != nil {
+		log.Fatalf("grpc listen: %v", err)
+	}
 	go func() {
 		log.Printf("service-a: HTTP listening on %s", httpAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http serve: %v", err)
-		}
-	}()
-	go func() {
-		log.Printf("service-a: gRPC listening on %s", grpcAddr)
-		if err := grpcSrv.Serve(lis); err != nil {
-			log.Fatalf("grpc serve: %v", err)
 		}
 	}()
 
@@ -99,12 +84,26 @@ type publisher interface {
 	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
 }
 
+// maxBodyBytes caps the ingest request body: events are small JSON, and io.ReadAll
+// would otherwise buffer an unbounded body into memory before validation runs.
+const maxBodyBytes = 1 << 20 // 1 MiB
+
 // handleEvents decodes and validates the request body; on success it publishes the
 // event to Kafka and returns 202, otherwise 400 with the validation reason.
 func handleEvents(pub publisher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "could not read request body", http.StatusBadRequest)
+			return
+		}
 		var e event.Event
-		if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+		if err := json.Unmarshal(body, &e); err != nil {
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -112,8 +111,9 @@ func handleEvents(pub publisher) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		value, _ := json.Marshal(e) // re-marshal the validated event onto the wire
-		if err := pub.WriteMessages(r.Context(), kafka.Message{Key: []byte(e.Source), Value: value}); err != nil {
+		// Forward the original validated bytes as-is — the consumer re-parses into the
+		// same struct, so a re-encode here would only burn CPU to reproduce them.
+		if err := pub.WriteMessages(r.Context(), kafka.Message{Key: []byte(e.Source), Value: body}); err != nil {
 			http.Error(w, "could not enqueue event", http.StatusServiceUnavailable)
 			return
 		}

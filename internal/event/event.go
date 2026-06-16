@@ -34,7 +34,7 @@ func (e Event) Validate() error {
 	if e.Source == "" {
 		return errors.New("source is required")
 	}
-	if len(e.Payload) == 0 || !json.Valid(e.Payload) || string(e.Payload) == "null" {
+	if !json.Valid(e.Payload) || string(e.Payload) == "null" { // json.Valid is already false for empty/nil
 		return errors.New("payload is required and must be valid JSON")
 	}
 	if e.OccurredAt.IsZero() {

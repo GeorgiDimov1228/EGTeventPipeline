@@ -8,40 +8,28 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"net"
-	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 
+	"egtpipeline/internal/config"
 	"egtpipeline/internal/event"
+	"egtpipeline/internal/grpcutil"
 	"egtpipeline/proto/eventpb"
 )
 
-func env(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
 func main() {
-	grpcAddr := env("GRPC_ADDR", ":50052")
-	brokers := strings.Split(env("KAFKA_BROKERS", "localhost:9094"), ",")
-	topic := env("KAFKA_TOPIC", "events")
-	group := env("KAFKA_GROUP", "event-consumer")
-	dbURL := env("DATABASE_URL", "postgres://egt:egt@localhost:5432/egt?sslmode=disable")
+	grpcAddr := config.Env("GRPC_ADDR", ":50052")
+	brokers := config.Brokers()
+	topic := config.Topic()
+	group := config.Env("KAFKA_GROUP", "event-consumer")
+	dbURL := config.Env("DATABASE_URL", "postgres://egt:egt@localhost:5432/egt?sslmode=disable")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -61,23 +49,11 @@ func main() {
 	})
 	defer reader.Close()
 
-	lis, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
+	grpcSrv := grpcutil.NewServer()
+	eventpb.RegisterEventServiceServer(grpcSrv, &grpcServer{pool: pool})
+	if err := grpcutil.Serve("service-b", grpcAddr, grpcSrv); err != nil {
 		log.Fatalf("grpc listen: %v", err)
 	}
-	grpcSrv := grpc.NewServer()
-	eventpb.RegisterEventServiceServer(grpcSrv, &grpcServer{pool: pool})
-	hs := health.NewServer()
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(grpcSrv, hs)
-	reflection.Register(grpcSrv) // so grpcurl works without the .proto files
-
-	go func() {
-		log.Printf("service-b: gRPC listening on %s", grpcAddr)
-		if err := grpcSrv.Serve(lis); err != nil {
-			log.Fatalf("grpc serve: %v", err)
-		}
-	}()
 
 	done := make(chan struct{})
 	go func() {
